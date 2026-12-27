@@ -43,34 +43,13 @@ std::string truncate_label(const std::string& s, std::size_t max_len) {
 std::string SvgExporter::render_trace(const Trace& trace,
                                       const std::vector<WhatIfRule>& rules,
                                       const SvgExportOptions& options) {
-    TraceDag dag = TraceDag::build(trace);
+    TraceDag dag = TraceDag::build(trace, options.overlap_eps_ns);
     DagAnalysis base = dag.analyze(true);
 
     DagAnalysis mod = base;
     if (!rules.empty()) {
         auto weights = dag.extract_weights();
-        const auto& adj = dag.adj();
-        const auto& spans = dag.spans();
-        for (std::size_t u = 0; u < adj.size(); ++u) {
-            for (std::size_t ei = 0; ei < adj[u].size(); ++ei) {
-                const auto& e = adj[u][ei];
-                if ((e.kind != EdgeKind::SpanDuration && e.kind != EdgeKind::SelfGap) ||
-                    e.span_index < 0) {
-                    continue;
-                }
-                DurationNs w = e.weight_ns;
-                bool matched = false;
-                for (const auto& r : rules) {
-                    if (r.matches(spans[e.span_index])) {
-                        w = r.apply(w);
-                        matched = true;
-                    }
-                }
-                if (matched) {
-                    weights[u][ei] = w;
-                }
-            }
-        }
+        WhatIfEngine::apply_deterministic_rules_to_dag(dag, rules, weights);
         mod = dag.analyze_with_weights(weights, false);
     }
 
@@ -122,7 +101,7 @@ std::string SvgExporter::render_trace(const Trace& trace,
     svg << "<rect width=\"" << options.width << "\" height=\"" << height << "\" fill=\"#0f172a\"/>\n";
 
     svg << "<text x=\"24\" y=\"32\" fill=\"#f8fafc\" font-size=\"17\" font-weight=\"700\">"
-        << xml_escape(options.title) << " — " << xml_escape(trace.trace_id) << "</text>\n";
+        << xml_escape(options.title) << " - " << xml_escape(trace.trace_id) << "</text>\n";
 
     std::ostringstream subtitle;
     subtitle << "Baseline: " << format_duration_ns(static_cast<double>(base.total_duration_ns));
@@ -133,6 +112,9 @@ std::string SvgExporter::render_trace(const Trace& trace,
     }
     subtitle << " | Spans: " << spans.size()
              << " | Critical: " << base.critical_span_indices.size();
+    if (options.overlap_eps_ns > 0) {
+        subtitle << " | eps: " << format_duration_ns(static_cast<double>(options.overlap_eps_ns));
+    }
     svg << "<text x=\"24\" y=\"52\" fill=\"#94a3b8\" font-size=\"12\">"
         << xml_escape(subtitle.str()) << "</text>\n";
 
@@ -186,9 +168,10 @@ std::string SvgExporter::render_trace(const Trace& trace,
         std::ostringstream tip;
         tip << sp.service << ":" << sp.operation
             << " | dur=" << format_duration_ns(dur_ns)
+            << " | self=" << format_duration_ns(static_cast<double>(bt.self_time_ns))
             << " | slack=" << format_duration_ns(static_cast<double>(bt.slack_ns))
             << " | critical=" << (bt.is_critical ? "yes" : "no");
-        if (bt.is_critical && bt.is_leaf) {
+        if (bt.is_critical && bt.self_time_ns > 0) {
             tip << " | max_saving=" << format_duration_ns(static_cast<double>(bt.max_saving_ns));
             if (bt.shadow_limiter_span >= 0) {
                 tip << " | limited_by=" << spans[bt.shadow_limiter_span].key();
@@ -222,7 +205,7 @@ std::string SvgExporter::render_trace(const Trace& trace,
         }
 
         std::string bar_text = format_duration_ns(dur_ns);
-        if (bt.is_critical && bt.is_leaf && bt.max_saving_ns < static_cast<DurationNs>(dur_ns)) {
+        if (bt.is_critical && bt.self_time_ns > 0 && bt.max_saving_ns < bt.self_time_ns) {
             bar_text += " (cap " + format_duration_ns(static_cast<double>(bt.max_saving_ns)) + ")";
         }
         if (bw >= 62.0) {

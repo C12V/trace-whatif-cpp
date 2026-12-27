@@ -1,53 +1,73 @@
 # trace-whatif-cpp
 
-Motor contrafactual em C++20 para traces distribuidos (OTLP JSON e NDJSON), sem dependencias externas. Reconstroi o DAG assincrono de cada requisicao, calcula caminho critico com teto de economia por efeito sombra, estima quantis de cauda via DDSketch mesclavel em paralelo (`std::jthread`), detecta contensao oculta inter-traces e exporta visualizacao Flame-Critical-Path em SVG.
+Motor contrafactual em C++20 para traces distribuidos (OTLP JSON, Jaeger JSON, Zipkin v2 e NDJSON), sem dependencias externas. Reconstroi o DAG causal de cada requisicao via poset de intervalos com reducao transitiva (diagrama de Hasse), calcula caminho critico e teto de economia por efeito sombra (incluindo self-time de nos nao-folha), executa simulacoes contrafactuais deterministicas e estocasticas (Monte Carlo, hedged requests e atribuicao marginal de p99), estima quantis de cauda via DDSketch auto-dimensionado e detecta contensao causal pela concorrencia na chegada.
 
 ## Funcionalidades
 
-- **Parser streaming JSON/NDJSON**: aceita spans compactos (`trace_id`, `span_id`, `parent_id`, `service`, `operation`, `start_ns`, `end_ns`, `links`) e OTLP JSON (`resourceSpans -> scopeSpans -> spans`).
-- **DAG assincrono com sanitizacao**: corrige clock skew negativo preservando hierarquia, separa filhos sequenciais (mantendo self-time gap) de ondas paralelas com barreira de sync-join (`max(end)`) e aceita `links`/`follows_from` com rejeicao automatica de ciclos.
-- **Caminho critico e efeito sombra**: passo topologico forward/backward em O(V+E) com calculo de slack e teto real de economia (`max_saving_ns`) antes que um ramo irmao paralelo vire o novo gargalo.
-- **DDSketch denso (2048 slots)**: cobre de 1ns a 10^17ns com erro relativo alpha = 0.01, bucket zero dedicado (clamp de negativos contabilizado) e merge O(B) entre threads.
-- **Contrafactual paralelo e Baseline vs Canary**: aplica regras como `db:query*=0.5,auth:verify-=20ms,cache:miss=0` (com clamp >= 0), recomputa todos os traces em `std::jthread` e compara distribuicoes p50/p95/p99/p99.9 por servico e por coorte.
-- **Detector de contensao inter-traces**: sweep-line O(N log N) com desempate `-1` antes de `+1`, integral de concorrencia ponderada no tempo, correlacao de Spearman com mid-ranks e inclinacao OLS `d(latencia)/dC`.
-- **Flame-Critical-Path SVG**: arquivo unico com destaque do caminho critico, contorno de ramos limitantes por efeito sombra, comparacao visual com overlay what-if e tooltips.
+- **Parser streaming zero-DOM (buffer 64 KiB)**: leitura SAX/pull sem arvore intermediaria, aceitando NDJSON/JSON compacto, OTLP JSON (`resourceSpans`), Jaeger JSON (`data[].spans` + `processes` resolvido mesmo apos os spans) e Zipkin v2 JSON (`timestamp`/`duration` convertidos de microssegundos para nanossegundos). Valida pares substitutos UTF-16 (rejeitando surrogates orfaos), verifica `ERANGE` em inteiros e conversoes de unidade, e escapa corretamente `\r`, `\t` e caracteres de controle `< 0x20` na saida JSON.
+- **DAG causal por poset de intervalos (Hasse)**: substitui agrupamento por ondas por grafo de precedencia reduzido transitivamente entre irmaos (`end(a) <= start(b) + eps`). Preserva cadeias sequenciais em paralelo com spans longos (ex.: `A=[0,100], B=[10,30], C=[35,60]` reduz para `60ms` ao zerar `A`). Separa `EdgeKind::LaunchOffset` (imutavel por regras no pai) de `EdgeKind::SelfGap`, aplica regras no pai proporcionalmente ao self-time total (soma exata via largest-remainder) e calcula efeito sombra tambem para o self-time de nos nao-folha.
+- **Simulador contrafactual e Tail at Scale**: suporta regras deterministicas (`*=`, `-=`, `+=`, `=`), `@cap=DUR`, `@scale_tail(pXX,fator)`, `~lognormal(p50=DUR,p99=DUR)` (Monte Carlo deterministico com `--mc-runs K --seed S`) e hedged requests (`@hedge=p95` ou `@hedge=25ms`), reportando ganho de p99 contra percentual extra de carga (QPS overhead).
+- **Atribuicao marginal de p99 (`--attribution`)**: isola cada `service:operation`, recomputa a distribuicao com a operacao zerada e reduzida em 10% descontando efeito sombra e ranqueia pelo impacto real no p99.
+- **DDSketch auto-dimensionado**: calcula o numero de slots dinamicamente para qualquer `alpha` cobrindo `[1ns, 10^17ns]` sem overflow silencioso (ex.: `alpha=0.001` usa mais de 19 mil slots; `alpha=0.01` usa 1959 slots), com merge associativo entre `std::jthread`.
+- **Detector de contensao causal na chegada**: sweep-line O(N log N) com desempate `-1` antes de `+1`, computando concorrencia exata na chegada `C_arrival(t_start)` (imune ao paradoxo de inspecao) ao lado de `C_avg`. Reporta correlacao de Spearman, t-statistic, p-valor bilateral exato (funcao beta incompleta regularizada) e regressao piecewise linear para identificar o joelho de saturacao `C*`.
+- **Flame-Critical-Path SVG**: exporta SVG unico com caminho critico, contorno de limitantes por efeito sombra, overlay what-if, tooltips e propagacao de `--eps`.
 
 ## Compilacao e testes
 
-Requer apenas `g++` com suporte a C++20 e `make`.
+Requer `g++` com suporte a C++20 e `make`. Compila com `-std=c++20 -O3 -Wall -Wextra -pthread -lm` sem warnings.
 
 ```bash
 make
 make test
 ```
 
+A suite `tests/test_whatif.cpp` contem 38 testes unitarios e adversariais cobrindo parser streaming cross-boundary (64 KiB), Jaeger/Zipkin/OTLP/NDJSON, surrogates UTF-16 malformados, `ERANGE`, escape de caracteres de controle, regressao causal `A,B,C -> 60ms`, `parent-=20ms` com multiplos gaps, imutabilidade de `LaunchOffset`, efeito sombra em nos nao-folha, Monte Carlo deterministico, hedged requests, atribuicao marginal de p99, DDSketch com `alpha=0.001` sem overflow e teste anti-vies do paradoxo de inspecao versus fila M/M/1 real.
+
+## Benchmark embutido
+
+Execucao de `./build/trace-whatif --bench 100000` (100.000 spans / 10.000 traces sinteticos, regras `db:query*=0.5,search:find@cap=40ms`, `-O3`):
+
+- 1 thread: `119.95 ms` (`833.68 k spans/s`)
+- 4 threads: `77.70 ms` (`1287.02 k spans/s`)
+- Speedup: `1.54x`
+- p50 / p99: `53.25ms / 173.31ms -> 47.23ms / 118.52ms`
+- Deterministico (1 vs 4 threads): `YES`
+
 ## Uso
 
 ```bash
 ./build/trace-whatif \
   --input examples/sample_traces.ndjson \
-  --what-if "db:query*=0.5,auth:verify-=20ms,cache:miss=0" \
+  --what-if "db:query@hedge=p50,auth:verify-=20ms" \
+  --mc-runs 5 \
+  --seed 42 \
+  --eps 1ms \
+  --attribution \
   --contention \
   --svg report.svg
 ```
 
-Comparando dois arquivos como coortes:
+Comparacao de coortes em JSON e benchmark:
 
 ```bash
 ./build/trace-whatif --baseline base.ndjson --canary canary.ndjson --threads 4 --json
+./build/trace-whatif --bench 100000 --json
 ```
 
 Opcoes principais:
 
-- `--input <arquivo>`: entrada NDJSON ou OTLP JSON.
-- `--baseline <arquivo> --canary <arquivo>`: comparacao entre coortes separadas.
-- `--what-if <regras>`: lista separada por virgula (`*=`, `-=`, `+=`, `=`). Aceita curingas `*` e `?` em servico/operacao.
-- `--threads <N>`: numero de threads (`0` = automatico).
-- `--eps <dur>`: tolerancia para considerar irmaos sequenciais em vez de sobrepostos.
-- `--contention`: executa sweep-line inter-traces.
-- `--svg <saida.svg>`: grava o SVG do trace selecionado (ou o mais lento).
-- `--trace-id <id>`: fixa o trace exibido no relatorio de efeito sombra e no SVG.
-- `--json`: imprime resumo em JSON.
+- `--input <arquivo>`: entrada NDJSON, OTLP JSON, Jaeger JSON ou Zipkin v2.
+- `--baseline <arquivo> --canary <arquivo>`: comparacao entre coortes.
+- `--what-if <regras>`: `*=`, `-=`, `+=`, `=`, `@cap=DUR`, `@scale_tail(pXX,fator)`, `~lognormal(p50=DUR,p99=DUR)`, `@hedge=pXX|DUR`.
+- `--mc-runs <K>` e `--seed <S>`: repeticoes e semente deterministica para regras estocasticas.
+- `--threads <N>`: worker threads (`0` = automatico).
+- `--eps <dur>`: tolerancia de sobreposicao para ordenacao sequencial entre irmaos.
+- `--attribution`: atribuicao marginal de p99 por `service:operation`.
+- `--contention`: analise causal de contensao (`C_arrival`, Spearman, p-valor, `C*`).
+- `--bench <N>`: benchmark sintetico com `N` spans (1 vs 4 threads).
+- `--svg <saida.svg>`: grava o SVG do trace selecionado (ou do mais lento).
+- `--trace-id <id>`: seleciona o trace exibido no relatorio de efeito sombra e no SVG.
+- `--json`: emite saida estruturada em JSON.
 
 ## Licenca
 

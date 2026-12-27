@@ -1,15 +1,17 @@
 #include "whatif/json_stream.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
-#include <variant>
 
 namespace whatif {
 
@@ -28,7 +30,6 @@ bool parse_duration_ns(std::string_view text, DurationNs& out) noexcept {
     if (text[pos] == '+' || text[pos] == '-') {
         ++pos;
     }
-    std::size_t num_start = 0;
     bool has_digit = false;
     bool has_dot = false;
     while (pos < text.size()) {
@@ -47,22 +48,23 @@ bool parse_duration_ns(std::string_view text, DurationNs& out) noexcept {
         return false;
     }
 
-    std::string num_str(text.substr(num_start, pos - num_start));
+    std::string num_str(text.substr(0, pos));
     std::string_view unit = text.substr(pos);
     while (!unit.empty() && std::isspace(static_cast<unsigned char>(unit.front()))) {
         unit.remove_prefix(1);
     }
 
+    errno = 0;
     char* endp = nullptr;
     double value = std::strtod(num_str.c_str(), &endp);
-    if (!endp || *endp != '\0' || !std::isfinite(value)) {
+    if (!endp || *endp != '\0' || errno == ERANGE || !std::isfinite(value)) {
         return false;
     }
 
     double mult = 1.0;
     if (unit.empty() || unit == "ns") {
         mult = 1.0;
-    } else if (unit == "us" || unit == "µs") {
+    } else if (unit == "us" || unit == "\xc2\xb5s") {
         mult = 1e3;
     } else if (unit == "ms") {
         mult = 1e6;
@@ -75,7 +77,9 @@ bool parse_duration_ns(std::string_view text, DurationNs& out) noexcept {
     }
 
     double ns = value * mult;
-    if (!std::isfinite(ns)) {
+    if (!std::isfinite(ns) ||
+        ns > static_cast<double>(std::numeric_limits<DurationNs>::max()) ||
+        ns < static_cast<double>(std::numeric_limits<DurationNs>::min())) {
         return false;
     }
     out = static_cast<DurationNs>(std::llround(ns));
@@ -124,102 +128,109 @@ bool wildcard_match(std::string_view pattern, std::string_view text) noexcept {
     return p == pattern.size();
 }
 
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (char ch : s) {
+        unsigned char c = static_cast<unsigned char>(ch);
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0x0F]);
+                    out.push_back(kHex[c & 0x0F]);
+                } else {
+                    out.push_back(ch);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
 namespace {
 
-struct JsonValue {
-    using Array = std::vector<JsonValue>;
-    using Object = std::unordered_map<std::string, JsonValue>;
-    std::variant<std::nullptr_t, bool, double, int64_t, std::string, Array, Object> data;
+constexpr int kMaxDepth = 64;
 
-    bool is_object() const noexcept { return std::holds_alternative<Object>(data); }
-    bool is_array() const noexcept { return std::holds_alternative<Array>(data); }
-    bool is_string() const noexcept { return std::holds_alternative<std::string>(data); }
-
-    const Object* as_object() const noexcept { return std::get_if<Object>(&data); }
-    const Array* as_array() const noexcept { return std::get_if<Array>(&data); }
-    const std::string* as_string() const noexcept { return std::get_if<std::string>(&data); }
-
-    const JsonValue* get(const std::string& key) const noexcept {
-        auto* obj = as_object();
-        if (!obj) {
-            return nullptr;
-        }
-        auto it = obj->find(key);
-        return it == obj->end() ? nullptr : &it->second;
-    }
-
-    std::string to_string_or(const std::string& fallback = "") const {
-        if (auto* s = std::get_if<std::string>(&data)) {
-            return *s;
-        }
-        if (auto* i = std::get_if<int64_t>(&data)) {
-            return std::to_string(*i);
-        }
-        if (auto* d = std::get_if<double>(&data)) {
-            return std::to_string(static_cast<int64_t>(*d));
-        }
-        return fallback;
-    }
-
-    bool to_int64(int64_t& out) const noexcept {
-        if (auto* i = std::get_if<int64_t>(&data)) {
-            out = *i;
-            return true;
-        }
-        if (auto* d = std::get_if<double>(&data)) {
-            if (!std::isfinite(*d)) {
-                return false;
-            }
-            out = static_cast<int64_t>(std::llround(*d));
-            return true;
-        }
-        if (auto* s = std::get_if<std::string>(&data)) {
-            if (s->empty()) {
-                return false;
-            }
-            char* endp = nullptr;
-            long long val = std::strtoll(s->c_str(), &endp, 10);
-            if (endp && *endp == '\0') {
-                out = static_cast<int64_t>(val);
-                return true;
-            }
-            double dval = std::strtod(s->c_str(), &endp);
-            if (endp && *endp == '\0' && std::isfinite(dval)) {
-                out = static_cast<int64_t>(std::llround(dval));
-                return true;
-            }
-            DurationNs parsed = 0;
-            if (parse_duration_ns(*s, parsed)) {
-                out = parsed;
-                return true;
-            }
-        }
+bool parse_int64_str(const std::string& raw, bool allow_duration, int64_t& out) noexcept {
+    if (raw.empty()) {
         return false;
     }
-};
+    errno = 0;
+    char* endp = nullptr;
+    long long iv = std::strtoll(raw.c_str(), &endp, 10);
+    if (endp && *endp == '\0') {
+        if (errno == ERANGE) {
+            return false;
+        }
+        out = static_cast<int64_t>(iv);
+        return true;
+    }
+    errno = 0;
+    double dv = std::strtod(raw.c_str(), &endp);
+    if (endp && *endp == '\0') {
+        if (errno == ERANGE || !std::isfinite(dv)) {
+            return false;
+        }
+        if (dv > static_cast<double>(std::numeric_limits<int64_t>::max()) ||
+            dv < static_cast<double>(std::numeric_limits<int64_t>::min())) {
+            return false;
+        }
+        out = static_cast<int64_t>(std::llround(dv));
+        return true;
+    }
+    if (allow_duration) {
+        return parse_duration_ns(raw, out);
+    }
+    return false;
+}
 
-class StreamReader {
+bool checked_us_to_ns(int64_t us, int64_t& ns) noexcept {
+    constexpr int64_t kMaxUs = std::numeric_limits<int64_t>::max() / 1000;
+    constexpr int64_t kMinUs = std::numeric_limits<int64_t>::min() / 1000;
+    if (us > kMaxUs || us < kMinUs) {
+        return false;
+    }
+    ns = us * 1000;
+    return true;
+}
+
+bool checked_add_i64(int64_t a, int64_t b, int64_t& out) noexcept {
+    if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+        return false;
+    }
+    if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) {
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+class BufferedReader {
 public:
-    explicit StreamReader(std::istream& in) : in_(in) {}
+    explicit BufferedReader(std::istream& in)
+        : in_(in), buf_(JsonTraceParser::kBufferSize) {}
 
     int peek() {
-        if (has_buf_) {
-            return buf_;
+        if (pos_ >= len_ && !refill()) {
+            return EOF;
         }
-        buf_ = in_.get();
-        has_buf_ = true;
-        return buf_;
+        return static_cast<unsigned char>(buf_[pos_]);
     }
 
     int get() {
-        if (has_buf_) {
-            has_buf_ = false;
-            if (buf_ == '\n') {
-                ++line_;
-            }
-            return buf_;
+        if (pos_ >= len_ && !refill()) {
+            return EOF;
         }
-        int c = in_.get();
+        int c = static_cast<unsigned char>(buf_[pos_++]);
         if (c == '\n') {
             ++line_;
         }
@@ -228,128 +239,27 @@ public:
 
     void skip_ws() {
         while (true) {
-            int c = peek();
-            if (c == EOF) {
-                break;
+            if (pos_ >= len_ && !refill()) {
+                return;
             }
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                get();
-            } else {
-                break;
+            while (pos_ < len_) {
+                char c = buf_[pos_];
+                if (c == ' ' || c == '\t' || c == '\r') {
+                    ++pos_;
+                } else if (c == '\n') {
+                    ++pos_;
+                    ++line_;
+                } else {
+                    return;
+                }
             }
         }
     }
 
     std::size_t line() const noexcept { return line_; }
 
-    bool parse_value(JsonValue& out, std::string& error, int depth = 0) {
-        if (depth > 64) {
-            error = "JSON nesting depth exceeded at line " + std::to_string(line_);
-            return false;
-        }
+    bool read_string(std::string& out, std::string& error) {
         skip_ws();
-        int c = peek();
-        if (c == EOF) {
-            error = "Unexpected EOF at line " + std::to_string(line_);
-            return false;
-        }
-        if (c == '{') {
-            return parse_object(out, error, depth + 1);
-        }
-        if (c == '[') {
-            return parse_array(out, error, depth + 1);
-        }
-        if (c == '"') {
-            std::string s;
-            if (!parse_string(s, error)) {
-                return false;
-            }
-            out.data = std::move(s);
-            return true;
-        }
-        if (c == 't') {
-            return parse_literal("true", true, out, error);
-        }
-        if (c == 'f') {
-            return parse_literal("false", false, out, error);
-        }
-        if (c == 'n') {
-            if (!consume_literal("null", error)) {
-                return false;
-            }
-            out.data = nullptr;
-            return true;
-        }
-        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
-            return parse_number(out, error);
-        }
-        error = std::string("Unexpected character '") + static_cast<char>(c) +
-                "' at line " + std::to_string(line_);
-        return false;
-    }
-
-private:
-    std::istream& in_;
-    bool has_buf_ = false;
-    int buf_ = EOF;
-    std::size_t line_ = 1;
-
-    bool consume_literal(const char* lit, std::string& error) {
-        for (const char* p = lit; *p; ++p) {
-            if (get() != *p) {
-                error = std::string("Invalid literal (expected ") + lit +
-                        ") at line " + std::to_string(line_);
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool parse_literal(const char* lit, bool val, JsonValue& out, std::string& error) {
-        if (!consume_literal(lit, error)) {
-            return false;
-        }
-        out.data = val;
-        return true;
-    }
-
-    static void append_utf8(std::string& out, uint32_t cp) {
-        if (cp <= 0x7F) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp <= 0x7FF) {
-            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp <= 0xFFFF) {
-            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
-            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
-    }
-
-    bool parse_hex4(uint32_t& value) {
-        value = 0;
-        for (int i = 0; i < 4; ++i) {
-            int c = get();
-            value <<= 4;
-            if (c >= '0' && c <= '9') {
-                value |= static_cast<uint32_t>(c - '0');
-            } else if (c >= 'a' && c <= 'f') {
-                value |= static_cast<uint32_t>(10 + c - 'a');
-            } else if (c >= 'A' && c <= 'F') {
-                value |= static_cast<uint32_t>(10 + c - 'A');
-            } else {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool parse_string(std::string& out, std::string& error) {
         if (get() != '"') {
             error = "Expected '\"' at line " + std::to_string(line_);
             return false;
@@ -377,17 +287,25 @@ private:
                     case 't': out.push_back('\t'); break;
                     case 'u': {
                         uint32_t cp = 0;
-                        if (!parse_hex4(cp)) {
+                        if (!read_hex4(cp)) {
                             error = "Invalid unicode escape at line " + std::to_string(line_);
                             return false;
                         }
+                        if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            error = "Orphan UTF-16 low surrogate at line " + std::to_string(line_);
+                            return false;
+                        }
                         if (cp >= 0xD800 && cp <= 0xDBFF) {
-                            if (get() == '\\' && get() == 'u') {
-                                uint32_t low = 0;
-                                if (parse_hex4(low) && low >= 0xDC00 && low <= 0xDFFF) {
-                                    cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
-                                }
+                            if (get() != '\\' || get() != 'u') {
+                                error = "Orphan UTF-16 high surrogate at line " + std::to_string(line_);
+                                return false;
                             }
+                            uint32_t low = 0;
+                            if (!read_hex4(low) || low < 0xDC00 || low > 0xDFFF) {
+                                error = "Invalid UTF-16 low surrogate at line " + std::to_string(line_);
+                                return false;
+                            }
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
                         }
                         append_utf8(out, cp);
                         break;
@@ -396,287 +314,914 @@ private:
                         error = "Invalid escape sequence at line " + std::to_string(line_);
                         return false;
                 }
+            } else if (c < 0x20) {
+                error = "Unescaped control character in string at line " + std::to_string(line_);
+                return false;
             } else {
                 out.push_back(static_cast<char>(c));
             }
         }
     }
 
-    bool parse_number(JsonValue& out, std::string& error) {
-        std::string raw;
-        bool is_float = false;
+    bool read_number_raw(std::string& raw, std::string& error) {
+        skip_ws();
+        raw.clear();
         if (peek() == '-') {
             raw.push_back(static_cast<char>(get()));
         }
+        bool has_digit = false;
         while (true) {
             int c = peek();
             if (c != EOF && std::isdigit(static_cast<unsigned char>(c))) {
+                has_digit = true;
                 raw.push_back(static_cast<char>(get()));
             } else if (c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') {
-                if ((c == '+' || c == '-') && (raw.empty() || (raw.back() != 'e' && raw.back() != 'E'))) {
+                if ((c == '+' || c == '-') &&
+                    (raw.empty() || (raw.back() != 'e' && raw.back() != 'E'))) {
                     break;
                 }
-                is_float = true;
                 raw.push_back(static_cast<char>(get()));
             } else {
                 break;
             }
         }
-        if (raw.empty() || raw == "-") {
+        if (!has_digit || raw.empty() || raw == "-") {
             error = "Invalid number at line " + std::to_string(line_);
             return false;
         }
-        char* endp = nullptr;
-        if (!is_float) {
-            long long iv = std::strtoll(raw.c_str(), &endp, 10);
-            if (endp && *endp == '\0') {
-                out.data = static_cast<int64_t>(iv);
-                return true;
-            }
-        }
-        double dv = std::strtod(raw.c_str(), &endp);
-        if (!endp || *endp != '\0' || !std::isfinite(dv)) {
-            error = "Invalid number '" + raw + "' at line " + std::to_string(line_);
-            return false;
-        }
-        out.data = dv;
         return true;
     }
 
-    bool parse_array(JsonValue& out, std::string& error, int depth) {
+    bool consume_literal(const char* lit, std::string& error) {
+        for (const char* p = lit; *p; ++p) {
+            if (get() != *p) {
+                error = std::string("Invalid literal (expected ") + lit +
+                        ") at line " + std::to_string(line_);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool read_scalar_as_string(std::string& out, bool& valid, std::string& error) {
+        skip_ws();
+        int c = peek();
+        if (c == '"') {
+            valid = true;
+            return read_string(out, error);
+        }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            valid = true;
+            return read_number_raw(out, error);
+        }
+        if (c == 't') {
+            if (!consume_literal("true", error)) return false;
+            out = "true";
+            valid = true;
+            return true;
+        }
+        if (c == 'f') {
+            if (!consume_literal("false", error)) return false;
+            out = "false";
+            valid = true;
+            return true;
+        }
+        if (c == 'n') {
+            if (!consume_literal("null", error)) return false;
+            out.clear();
+            valid = false;
+            return true;
+        }
+        valid = false;
+        return skip_value(error, 1);
+    }
+
+    bool read_int64_field(int64_t& out, bool& ok, bool allow_duration, std::string& error) {
+        skip_ws();
+        int c = peek();
+        if (c == 'n') {
+            if (!consume_literal("null", error)) return false;
+            ok = false;
+            return true;
+        }
+        std::string raw;
+        if (c == '"') {
+            if (!read_string(raw, error)) return false;
+        } else if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            if (!read_number_raw(raw, error)) return false;
+        } else {
+            ok = false;
+            return skip_value(error, 1);
+        }
+        if (!parse_int64_str(raw, allow_duration, out)) {
+            error = "Integer overflow or invalid integer '" + raw + "' at line " + std::to_string(line_);
+            return false;
+        }
+        ok = true;
+        return true;
+    }
+
+    bool skip_value(std::string& error, int depth = 0) {
+        if (depth > kMaxDepth) {
+            error = "JSON nesting depth exceeded at line " + std::to_string(line_);
+            return false;
+        }
+        skip_ws();
+        int c = peek();
+        if (c == EOF) {
+            error = "Unexpected EOF at line " + std::to_string(line_);
+            return false;
+        }
+        if (c == '"') {
+            std::string discard;
+            return read_string(discard, error);
+        }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            std::string discard;
+            return read_number_raw(discard, error);
+        }
+        if (c == 't') return consume_literal("true", error);
+        if (c == 'f') return consume_literal("false", error);
+        if (c == 'n') return consume_literal("null", error);
+        if (c == '[') {
+            get();
+            skip_ws();
+            if (peek() == ']') {
+                get();
+                return true;
+            }
+            while (true) {
+                if (!skip_value(error, depth + 1)) return false;
+                skip_ws();
+                int sep = get();
+                if (sep == ']') return true;
+                if (sep != ',') {
+                    error = "Expected ',' or ']' at line " + std::to_string(line_);
+                    return false;
+                }
+            }
+        }
+        if (c == '{') {
+            get();
+            skip_ws();
+            if (peek() == '}') {
+                get();
+                return true;
+            }
+            std::string k;
+            while (true) {
+                if (!read_string(k, error)) return false;
+                skip_ws();
+                if (get() != ':') {
+                    error = "Expected ':' at line " + std::to_string(line_);
+                    return false;
+                }
+                if (!skip_value(error, depth + 1)) return false;
+                skip_ws();
+                int sep = get();
+                if (sep == '}') return true;
+                if (sep != ',') {
+                    error = "Expected ',' or '}' at line " + std::to_string(line_);
+                    return false;
+                }
+            }
+        }
+        error = std::string("Unexpected character '") + static_cast<char>(c) +
+                "' at line " + std::to_string(line_);
+        return false;
+    }
+
+    template <typename Fn>
+    bool for_each_object_field(Fn&& fn, std::string& error, int depth = 0) {
+        if (depth > kMaxDepth) {
+            error = "JSON nesting depth exceeded at line " + std::to_string(line_);
+            return false;
+        }
+        skip_ws();
+        if (get() != '{') {
+            error = "Expected '{' at line " + std::to_string(line_);
+            return false;
+        }
+        skip_ws();
+        if (peek() == '}') {
+            get();
+            return true;
+        }
+        std::string key;
+        while (true) {
+            if (!read_string(key, error)) return false;
+            skip_ws();
+            if (get() != ':') {
+                error = "Expected ':' at line " + std::to_string(line_);
+                return false;
+            }
+            if (!fn(key, error, depth + 1)) return false;
+            skip_ws();
+            int sep = get();
+            if (sep == '}') return true;
+            if (sep != ',') {
+                error = "Expected ',' or '}' at line " + std::to_string(line_);
+                return false;
+            }
+        }
+    }
+
+    template <typename Fn>
+    bool for_each_array_elem(Fn&& fn, std::string& error, int depth = 0) {
+        if (depth > kMaxDepth) {
+            error = "JSON nesting depth exceeded at line " + std::to_string(line_);
+            return false;
+        }
+        skip_ws();
         if (get() != '[') {
             error = "Expected '[' at line " + std::to_string(line_);
             return false;
         }
-        JsonValue::Array arr;
         skip_ws();
         if (peek() == ']') {
             get();
-            out.data = std::move(arr);
             return true;
         }
         while (true) {
-            JsonValue elem;
-            if (!parse_value(elem, error, depth)) {
-                return false;
-            }
-            arr.push_back(std::move(elem));
+            if (!fn(error, depth + 1)) return false;
             skip_ws();
-            int c = get();
-            if (c == ']') {
-                out.data = std::move(arr);
-                return true;
-            }
-            if (c != ',') {
+            int sep = get();
+            if (sep == ']') return true;
+            if (sep != ',') {
                 error = "Expected ',' or ']' at line " + std::to_string(line_);
                 return false;
             }
         }
     }
 
-    bool parse_object(JsonValue& out, std::string& error, int depth) {
-        if (get() != '{') {
-            error = "Expected '{' at line " + std::to_string(line_);
+private:
+    std::istream& in_;
+    std::vector<char> buf_;
+    std::size_t pos_ = 0;
+    std::size_t len_ = 0;
+    std::size_t line_ = 1;
+
+    bool refill() {
+        if (!in_) {
             return false;
         }
-        JsonValue::Object obj;
-        skip_ws();
-        if (peek() == '}') {
-            get();
-            out.data = std::move(obj);
-            return true;
+        in_.read(buf_.data(), static_cast<std::streamsize>(buf_.size()));
+        len_ = static_cast<std::size_t>(in_.gcount());
+        pos_ = 0;
+        return len_ > 0;
+    }
+
+    static void append_utf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7F) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FF) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         }
-        while (true) {
-            skip_ws();
-            std::string key;
-            if (!parse_string(key, error)) {
-                return false;
-            }
-            skip_ws();
-            if (get() != ':') {
-                error = "Expected ':' at line " + std::to_string(line_);
-                return false;
-            }
-            JsonValue val;
-            if (!parse_value(val, error, depth)) {
-                return false;
-            }
-            obj.insert_or_assign(std::move(key), std::move(val));
-            skip_ws();
+    }
+
+    bool read_hex4(uint32_t& value) {
+        value = 0;
+        for (int i = 0; i < 4; ++i) {
             int c = get();
-            if (c == '}') {
-                out.data = std::move(obj);
-                return true;
-            }
-            if (c != ',') {
-                error = "Expected ',' or '}' at line " + std::to_string(line_);
+            value <<= 4;
+            if (c >= '0' && c <= '9') {
+                value |= static_cast<uint32_t>(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                value |= static_cast<uint32_t>(10 + c - 'a');
+            } else if (c >= 'A' && c <= 'F') {
+                value |= static_cast<uint32_t>(10 + c - 'A');
+            } else {
                 return false;
             }
         }
+        return true;
     }
 };
 
-std::string extract_otlp_attr_string(const JsonValue* attrs, const std::string& target_key) {
-    if (!attrs || !attrs->is_array()) {
-        return "";
-    }
-    for (const auto& item : *attrs->as_array()) {
-        const auto* k = item.get("key");
-        const auto* v = item.get("value");
-        if (!k || !v || k->to_string_or() != target_key) {
-            continue;
-        }
-        if (const auto* sv = v->get("stringValue")) {
-            return sv->to_string_or();
-        }
-        if (const auto* iv = v->get("intValue")) {
-            return iv->to_string_or();
-        }
-    }
-    return "";
-}
+class StreamingTraceDecoder {
+public:
+    StreamingTraceDecoder(BufferedReader& r, std::vector<Span>& out_spans, ParseStats& stats)
+        : r_(r), out_spans_(out_spans), stats_(stats) {}
 
-void append_links(const JsonValue* links_val, Span& span) {
-    if (!links_val || !links_val->is_array()) {
-        return;
+    bool parse_root(std::string& error) {
+        while (true) {
+            r_.skip_ws();
+            int c = r_.peek();
+            if (c == EOF) {
+                return true;
+            }
+            if (c == '{') {
+                if (!parse_top_object(error, 0)) return false;
+            } else if (c == '[') {
+                if (!r_.for_each_array_elem([&](std::string& err, int depth) {
+                    r_.skip_ws();
+                    if (r_.peek() == '{') {
+                        return parse_top_object(err, depth);
+                    }
+                    ++stats_.skipped_records;
+                    return r_.skip_value(err, depth);
+                }, error, 0)) {
+                    return false;
+                }
+            } else {
+                ++stats_.skipped_records;
+                if (!r_.skip_value(error, 0)) return false;
+            }
+        }
     }
-    for (const auto& lv : *links_val->as_array()) {
-        SpanLink link;
-        if (const auto* tid = lv.get("trace_id")) {
-            link.trace_id = tid->to_string_or();
-        } else if (const auto* tid2 = lv.get("traceId")) {
-            link.trace_id = tid2->to_string_or();
+
+private:
+    BufferedReader& r_;
+    std::vector<Span>& out_spans_;
+    ParseStats& stats_;
+
+    struct PendingSpan {
+        Span span;
+        bool has_start_ns = false;
+        bool has_end_ns = false;
+        bool has_timestamp_us = false;
+        bool has_duration_us = false;
+        bool has_zipkin_hint = false;
+        int64_t timestamp_us = 0;
+        int64_t duration_us = 0;
+        std::string process_id;
+    };
+
+    bool parse_otlp_attr_value(std::string& val, std::string& error, int depth) {
+        val.clear();
+        r_.skip_ws();
+        if (r_.peek() != '{') {
+            return r_.skip_value(error, depth);
         }
-        if (const auto* sid = lv.get("span_id")) {
-            link.span_id = sid->to_string_or();
-        } else if (const auto* sid2 = lv.get("spanId")) {
-            link.span_id = sid2->to_string_or();
+        return r_.for_each_object_field([&](const std::string& k, std::string& err, int d) {
+            if (k == "stringValue" || k == "intValue") {
+                bool valid = false;
+                std::string tmp;
+                if (!r_.read_scalar_as_string(tmp, valid, err)) return false;
+                if (valid) val = std::move(tmp);
+                return true;
+            }
+            return r_.skip_value(err, d);
+        }, error, depth);
+    }
+
+    bool parse_otlp_attributes(std::string& service_name,
+                               std::string& cohort,
+                               std::string& link_kind,
+                               std::string& error,
+                               int depth) {
+        r_.skip_ws();
+        if (r_.peek() != '[') {
+            return r_.skip_value(error, depth);
         }
-        if (const auto* kind = lv.get("kind")) {
-            link.kind = kind->to_string_or("follows_from");
-        } else if (const auto* attrs = lv.get("attributes")) {
-            link.kind = extract_otlp_attr_string(attrs, "link.kind");
+        return r_.for_each_array_elem([&](std::string& err, int d) {
+            r_.skip_ws();
+            if (r_.peek() != '{') return r_.skip_value(err, d);
+            std::string attr_key;
+            std::string attr_val;
+            if (!r_.for_each_object_field([&](const std::string& k, std::string& e2, int d2) {
+                if (k == "key") {
+                    bool valid = false;
+                    return r_.read_scalar_as_string(attr_key, valid, e2);
+                }
+                if (k == "value") {
+                    return parse_otlp_attr_value(attr_val, e2, d2);
+                }
+                return r_.skip_value(e2, d2);
+            }, err, d)) {
+                return false;
+            }
+            if (attr_key == "service.name" && !attr_val.empty()) {
+                service_name = std::move(attr_val);
+            } else if ((attr_key == "deployment.cohort" || attr_key == "cohort") && !attr_val.empty()) {
+                cohort = std::move(attr_val);
+            } else if (attr_key == "link.kind" && !attr_val.empty()) {
+                link_kind = std::move(attr_val);
+            }
+            return true;
+        }, error, depth);
+    }
+
+    bool parse_links_array(std::vector<SpanLink>& links, std::string& error, int depth) {
+        r_.skip_ws();
+        if (r_.peek() != '[') {
+            return r_.skip_value(error, depth);
+        }
+        return r_.for_each_array_elem([&](std::string& err, int d) {
+            r_.skip_ws();
+            if (r_.peek() != '{') return r_.skip_value(err, d);
+            SpanLink link;
+            std::string attr_kind;
+            if (!r_.for_each_object_field([&](const std::string& k, std::string& e2, int d2) {
+                if (k == "trace_id" || k == "traceId") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(link.trace_id, v, e2);
+                }
+                if (k == "span_id" || k == "spanId") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(link.span_id, v, e2);
+                }
+                if (k == "kind") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(link.kind, v, e2);
+                }
+                if (k == "attributes") {
+                    std::string unused_svc, unused_cohort;
+                    return parse_otlp_attributes(unused_svc, unused_cohort, attr_kind, e2, d2);
+                }
+                return r_.skip_value(e2, d2);
+            }, err, d)) {
+                return false;
+            }
             if (link.kind.empty()) {
-                link.kind = "follows_from";
+                link.kind = attr_kind.empty() ? "follows_from" : std::move(attr_kind);
             }
-        } else {
-            link.kind = "follows_from";
-        }
-        if (!link.span_id.empty()) {
-            span.links.push_back(std::move(link));
-        }
+            if (!link.span_id.empty()) {
+                links.push_back(std::move(link));
+            }
+            return true;
+        }, error, depth);
     }
-}
 
-bool decode_compact_span(const JsonValue& obj, Span& out) {
-    const auto* trace_id = obj.get("trace_id");
-    const auto* span_id = obj.get("span_id");
-    const auto* start_v = obj.get("start_ns");
-    const auto* end_v = obj.get("end_ns");
-    if (!trace_id || !span_id || !start_v || !end_v) {
-        return false;
-    }
-    out.trace_id = trace_id->to_string_or();
-    out.span_id = span_id->to_string_or();
-    if (out.trace_id.empty() || out.span_id.empty()) {
-        return false;
-    }
-    if (!start_v->to_int64(out.start_ns) || !end_v->to_int64(out.end_ns)) {
-        return false;
-    }
-    if (const auto* pid = obj.get("parent_id")) {
-        out.parent_id = pid->to_string_or();
-    }
-    if (const auto* svc = obj.get("service")) {
-        out.service = svc->to_string_or("unknown");
-    } else {
-        out.service = "unknown";
-    }
-    if (const auto* op = obj.get("operation")) {
-        out.operation = op->to_string_or("op");
-    } else if (const auto* name = obj.get("name")) {
-        out.operation = name->to_string_or("op");
-    } else {
-        out.operation = "op";
-    }
-    if (const auto* cohort = obj.get("cohort")) {
-        out.cohort = cohort->to_string_or();
-    } else if (const auto* tags = obj.get("tags")) {
-        if (const auto* tc = tags->get("cohort")) {
-            out.cohort = tc->to_string_or();
+    bool parse_tags_cohort(std::string& cohort, std::string& error, int depth) {
+        r_.skip_ws();
+        if (r_.peek() == '{') {
+            return r_.for_each_object_field([&](const std::string& k, std::string& e2, int d2) {
+                if (k == "cohort") {
+                    bool v = false;
+                    std::string tmp;
+                    if (!r_.read_scalar_as_string(tmp, v, e2)) return false;
+                    if (v && !tmp.empty()) cohort = std::move(tmp);
+                    return true;
+                }
+                return r_.skip_value(e2, d2);
+            }, error, depth);
         }
+        if (r_.peek() == '[') {
+            return r_.for_each_array_elem([&](std::string& e2, int d2) {
+                r_.skip_ws();
+                if (r_.peek() != '{') return r_.skip_value(e2, d2);
+                std::string tk, tv;
+                if (!r_.for_each_object_field([&](const std::string& k, std::string& e3, int d3) {
+                    if (k == "key") {
+                        bool v = false;
+                        return r_.read_scalar_as_string(tk, v, e3);
+                    }
+                    if (k == "value") {
+                        bool v = false;
+                        return r_.read_scalar_as_string(tv, v, e3);
+                    }
+                    return r_.skip_value(e3, d3);
+                }, e2, d2)) {
+                    return false;
+                }
+                if (tk == "cohort" && !tv.empty()) {
+                    cohort = std::move(tv);
+                }
+                return true;
+            }, error, depth);
+        }
+        return r_.skip_value(error, depth);
     }
-    append_links(obj.get("links"), out);
-    return true;
-}
 
-void ingest_otlp(const JsonValue& root,
-                 std::vector<Span>& out_spans,
-                 std::size_t& skipped) {
-    const auto* rs_arr = root.get("resourceSpans");
-    if (!rs_arr || !rs_arr->is_array()) {
-        return;
+    bool parse_otlp_resource_spans(std::string& error, int depth) {
+        r_.skip_ws();
+        if (r_.peek() != '[') {
+            return r_.skip_value(error, depth);
+        }
+        stats_.detected_otlp = true;
+        return r_.for_each_array_elem([&](std::string& err, int d) {
+            r_.skip_ws();
+            if (r_.peek() != '{') return r_.skip_value(err, d);
+            std::string service = "unknown";
+            std::string resource_cohort;
+            std::vector<Span> pending_rs;
+            if (!r_.for_each_object_field([&](const std::string& k, std::string& e2, int d2) {
+                if (k == "resource") {
+                    r_.skip_ws();
+                    if (r_.peek() != '{') return r_.skip_value(e2, d2);
+                    return r_.for_each_object_field([&](const std::string& rk, std::string& e3, int d3) {
+                        if (rk == "attributes") {
+                            std::string unused_lk;
+                            return parse_otlp_attributes(service, resource_cohort, unused_lk, e3, d3);
+                        }
+                        return r_.skip_value(e3, d3);
+                    }, e2, d2);
+                }
+                if (k == "scopeSpans" || k == "instrumentationLibrarySpans") {
+                    r_.skip_ws();
+                    if (r_.peek() != '[') return r_.skip_value(e2, d2);
+                    return r_.for_each_array_elem([&](std::string& e3, int d3) {
+                        r_.skip_ws();
+                        if (r_.peek() != '{') return r_.skip_value(e3, d3);
+                        return r_.for_each_object_field([&](const std::string& sk, std::string& e4, int d4) {
+                            if (sk == "spans") {
+                                return parse_otlp_spans_array(pending_rs, e4, d4);
+                            }
+                            return r_.skip_value(e4, d4);
+                        }, e3, d3);
+                    }, e2, d2);
+                }
+                return r_.skip_value(e2, d2);
+            }, err, d)) {
+                return false;
+            }
+            for (auto& sp : pending_rs) {
+                if (sp.service.empty()) sp.service = service;
+                if (sp.cohort.empty()) sp.cohort = resource_cohort;
+                out_spans_.push_back(std::move(sp));
+            }
+            return true;
+        }, error, depth);
     }
-    for (const auto& rs : *rs_arr->as_array()) {
-        std::string service = "unknown";
-        std::string resource_cohort;
-        if (const auto* resource = rs.get("resource")) {
-            const auto* attrs = resource->get("attributes");
-            std::string svc = extract_otlp_attr_string(attrs, "service.name");
-            if (!svc.empty()) {
-                service = std::move(svc);
-            }
-            resource_cohort = extract_otlp_attr_string(attrs, "deployment.cohort");
-            if (resource_cohort.empty()) {
-                resource_cohort = extract_otlp_attr_string(attrs, "cohort");
-            }
+
+    bool parse_otlp_spans_array(std::vector<Span>& dst, std::string& error, int depth) {
+        r_.skip_ws();
+        if (r_.peek() != '[') {
+            return r_.skip_value(error, depth);
         }
-        const auto* ss_arr = rs.get("scopeSpans");
-        if (!ss_arr) {
-            ss_arr = rs.get("instrumentationLibrarySpans");
-        }
-        if (!ss_arr || !ss_arr->is_array()) {
-            continue;
-        }
-        for (const auto& ss : *ss_arr->as_array()) {
-            const auto* spans = ss.get("spans");
-            if (!spans || !spans->is_array()) {
-                continue;
+        return r_.for_each_array_elem([&](std::string& err, int d) {
+            r_.skip_ws();
+            if (r_.peek() != '{') {
+                ++stats_.skipped_records;
+                return r_.skip_value(err, d);
             }
-            for (const auto& sp : *spans->as_array()) {
-                const auto* tid = sp.get("traceId");
-                const auto* sid = sp.get("spanId");
-                const auto* st = sp.get("startTimeUnixNano");
-                const auto* et = sp.get("endTimeUnixNano");
-                if (!tid || !sid || !st || !et) {
-                    ++skipped;
+            Span s;
+            bool has_start = false;
+            bool has_end = false;
+            if (!r_.for_each_object_field([&](const std::string& k, std::string& e2, int d2) {
+                if (k == "traceId") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(s.trace_id, v, e2);
+                }
+                if (k == "spanId") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(s.span_id, v, e2);
+                }
+                if (k == "parentSpanId") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(s.parent_id, v, e2);
+                }
+                if (k == "name") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(s.operation, v, e2);
+                }
+                if (k == "startTimeUnixNano") {
+                    return r_.read_int64_field(s.start_ns, has_start, true, e2);
+                }
+                if (k == "endTimeUnixNano") {
+                    return r_.read_int64_field(s.end_ns, has_end, true, e2);
+                }
+                if (k == "attributes") {
+                    std::string unused_svc, unused_lk;
+                    return parse_otlp_attributes(unused_svc, s.cohort, unused_lk, e2, d2);
+                }
+                if (k == "links") {
+                    return parse_links_array(s.links, e2, d2);
+                }
+                return r_.skip_value(e2, d2);
+            }, err, d)) {
+                return false;
+            }
+            if (s.trace_id.empty() || s.span_id.empty() || !has_start || !has_end) {
+                ++stats_.skipped_records;
+                return true;
+            }
+            if (s.operation.empty()) s.operation = "op";
+            dst.push_back(std::move(s));
+            return true;
+        }, error, depth);
+    }
+
+    bool parse_jaeger_data(std::string& error, int depth) {
+        r_.skip_ws();
+        if (r_.peek() != '[') {
+            return r_.skip_value(error, depth);
+        }
+        stats_.detected_jaeger = true;
+        return r_.for_each_array_elem([&](std::string& err, int d) {
+            r_.skip_ws();
+            if (r_.peek() != '{') {
+                ++stats_.skipped_records;
+                return r_.skip_value(err, d);
+            }
+            std::string trace_id;
+            std::unordered_map<std::string, std::string> processes;
+            std::vector<PendingSpan> pending;
+            if (!r_.for_each_object_field([&](const std::string& k, std::string& e2, int d2) {
+                if (k == "traceID" || k == "traceId") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(trace_id, v, e2);
+                }
+                if (k == "processes") {
+                    r_.skip_ws();
+                    if (r_.peek() != '{') return r_.skip_value(e2, d2);
+                    return r_.for_each_object_field([&](const std::string& pid, std::string& e3, int d3) {
+                        r_.skip_ws();
+                        if (r_.peek() != '{') return r_.skip_value(e3, d3);
+                        std::string svc;
+                        if (!r_.for_each_object_field([&](const std::string& pk, std::string& e4, int d4) {
+                            if (pk == "serviceName") {
+                                bool v = false;
+                                return r_.read_scalar_as_string(svc, v, e4);
+                            }
+                            return r_.skip_value(e4, d4);
+                        }, e3, d3)) {
+                            return false;
+                        }
+                        if (!svc.empty()) {
+                            processes.insert_or_assign(pid, std::move(svc));
+                        }
+                        return true;
+                    }, e2, d2);
+                }
+                if (k == "spans") {
+                    return parse_jaeger_spans(pending, e2, d2);
+                }
+                return r_.skip_value(e2, d2);
+            }, err, d)) {
+                return false;
+            }
+            for (auto& ps : pending) {
+                if (ps.span.trace_id.empty()) ps.span.trace_id = trace_id;
+                if (ps.span.service.empty()) {
+                    auto it = processes.find(ps.process_id);
+                    ps.span.service = (it != processes.end()) ? it->second : "unknown";
+                }
+                if (ps.span.operation.empty()) ps.span.operation = "op";
+                int64_t start_ns = 0;
+                int64_t dur_ns = 0;
+                int64_t end_ns = 0;
+                if (ps.span.trace_id.empty() || ps.span.span_id.empty() || !ps.has_timestamp_us ||
+                    !checked_us_to_ns(ps.timestamp_us, start_ns) ||
+                    !checked_us_to_ns(ps.has_duration_us ? ps.duration_us : 0, dur_ns) ||
+                    !checked_add_i64(start_ns, dur_ns, end_ns)) {
+                    ++stats_.skipped_records;
                     continue;
                 }
-                Span s;
-                s.trace_id = tid->to_string_or();
-                s.span_id = sid->to_string_or();
-                if (s.trace_id.empty() || s.span_id.empty() ||
-                    !st->to_int64(s.start_ns) || !et->to_int64(s.end_ns)) {
-                    ++skipped;
-                    continue;
+                ps.span.start_ns = start_ns;
+                ps.span.end_ns = end_ns;
+                out_spans_.push_back(std::move(ps.span));
+            }
+            return true;
+        }, error, depth);
+    }
+
+    bool parse_jaeger_spans(std::vector<PendingSpan>& pending, std::string& error, int depth) {
+        r_.skip_ws();
+        if (r_.peek() != '[') {
+            return r_.skip_value(error, depth);
+        }
+        return r_.for_each_array_elem([&](std::string& err, int d) {
+            r_.skip_ws();
+            if (r_.peek() != '{') {
+                ++stats_.skipped_records;
+                return r_.skip_value(err, d);
+            }
+            PendingSpan ps;
+            if (!r_.for_each_object_field([&](const std::string& k, std::string& e2, int d2) {
+                if (k == "traceID" || k == "traceId") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(ps.span.trace_id, v, e2);
                 }
-                if (const auto* pid = sp.get("parentSpanId")) {
-                    s.parent_id = pid->to_string_or();
+                if (k == "spanID" || k == "spanId") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(ps.span.span_id, v, e2);
                 }
-                s.service = service;
-                if (const auto* name = sp.get("name")) {
-                    s.operation = name->to_string_or("op");
-                } else {
-                    s.operation = "op";
+                if (k == "operationName" || k == "name") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(ps.span.operation, v, e2);
                 }
-                std::string span_cohort = extract_otlp_attr_string(sp.get("attributes"), "cohort");
-                s.cohort = !span_cohort.empty() ? std::move(span_cohort) : resource_cohort;
-                append_links(sp.get("links"), s);
-                out_spans.push_back(std::move(s));
+                if (k == "processID") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(ps.process_id, v, e2);
+                }
+                if (k == "startTime") {
+                    return r_.read_int64_field(ps.timestamp_us, ps.has_timestamp_us, false, e2);
+                }
+                if (k == "duration") {
+                    return r_.read_int64_field(ps.duration_us, ps.has_duration_us, false, e2);
+                }
+                if (k == "tags") {
+                    return parse_tags_cohort(ps.span.cohort, e2, d2);
+                }
+                if (k == "references") {
+                    r_.skip_ws();
+                    if (r_.peek() != '[') return r_.skip_value(e2, d2);
+                    return r_.for_each_array_elem([&](std::string& e3, int d3) {
+                        r_.skip_ws();
+                        if (r_.peek() != '{') return r_.skip_value(e3, d3);
+                        std::string ref_type, ref_tid, ref_sid;
+                        if (!r_.for_each_object_field([&](const std::string& rk, std::string& e4, int d4) {
+                            if (rk == "refType") {
+                                bool v = false;
+                                return r_.read_scalar_as_string(ref_type, v, e4);
+                            }
+                            if (rk == "traceID" || rk == "traceId") {
+                                bool v = false;
+                                return r_.read_scalar_as_string(ref_tid, v, e4);
+                            }
+                            if (rk == "spanID" || rk == "spanId") {
+                                bool v = false;
+                                return r_.read_scalar_as_string(ref_sid, v, e4);
+                            }
+                            return r_.skip_value(e4, d4);
+                        }, e3, d3)) {
+                            return false;
+                        }
+                        if (ref_type == "CHILD_OF" && ps.span.parent_id.empty() && !ref_sid.empty()) {
+                            ps.span.parent_id = std::move(ref_sid);
+                        } else if (ref_type == "FOLLOWS_FROM" && !ref_sid.empty()) {
+                            ps.span.links.push_back(SpanLink{std::move(ref_tid), std::move(ref_sid), "follows_from"});
+                        }
+                        return true;
+                    }, e2, d2);
+                }
+                return r_.skip_value(e2, d2);
+            }, err, d)) {
+                return false;
+            }
+            pending.push_back(std::move(ps));
+            return true;
+        }, error, depth);
+    }
+
+    bool finalize_pending_span(PendingSpan& ps) {
+        if (ps.has_start_ns && ps.has_end_ns) {
+            if (ps.span.trace_id.empty() || ps.span.span_id.empty()) {
+                ++stats_.skipped_records;
+                return false;
+            }
+            if (ps.span.service.empty()) ps.span.service = "unknown";
+            if (ps.span.operation.empty()) ps.span.operation = "op";
+            out_spans_.push_back(std::move(ps.span));
+            return true;
+        }
+        if (ps.has_timestamp_us && ps.has_zipkin_hint) {
+            int64_t start_ns = 0;
+            int64_t dur_ns = 0;
+            int64_t end_ns = 0;
+            if (ps.span.trace_id.empty() || ps.span.span_id.empty() ||
+                !checked_us_to_ns(ps.timestamp_us, start_ns) ||
+                !checked_us_to_ns(ps.has_duration_us ? ps.duration_us : 0, dur_ns) ||
+                !checked_add_i64(start_ns, dur_ns, end_ns)) {
+                ++stats_.skipped_records;
+                return false;
+            }
+            stats_.detected_zipkin = true;
+            ps.span.start_ns = start_ns;
+            ps.span.end_ns = end_ns;
+            if (ps.span.service.empty()) ps.span.service = "unknown";
+            if (ps.span.operation.empty()) ps.span.operation = "op";
+            out_spans_.push_back(std::move(ps.span));
+            return true;
+        }
+        ++stats_.skipped_records;
+        return false;
+    }
+
+    bool read_span_object_field(PendingSpan& ps,
+                                const std::string& k,
+                                std::string& error,
+                                int depth) {
+        if (k == "trace_id") {
+            bool v = false;
+            return r_.read_scalar_as_string(ps.span.trace_id, v, error);
+        }
+        if (k == "traceId") {
+            bool v = false;
+            ps.has_zipkin_hint = true;
+            return r_.read_scalar_as_string(ps.span.trace_id, v, error);
+        }
+        if (k == "span_id") {
+            bool v = false;
+            return r_.read_scalar_as_string(ps.span.span_id, v, error);
+        }
+        if (k == "id") {
+            bool v = false;
+            ps.has_zipkin_hint = true;
+            return r_.read_scalar_as_string(ps.span.span_id, v, error);
+        }
+        if (k == "parent_id") {
+            bool v = false;
+            return r_.read_scalar_as_string(ps.span.parent_id, v, error);
+        }
+        if (k == "parentId") {
+            bool v = false;
+            ps.has_zipkin_hint = true;
+            return r_.read_scalar_as_string(ps.span.parent_id, v, error);
+        }
+        if (k == "service") {
+            bool v = false;
+            return r_.read_scalar_as_string(ps.span.service, v, error);
+        }
+        if (k == "operation" || k == "name") {
+            bool v = false;
+            return r_.read_scalar_as_string(ps.span.operation, v, error);
+        }
+        if (k == "cohort") {
+            bool v = false;
+            return r_.read_scalar_as_string(ps.span.cohort, v, error);
+        }
+        if (k == "start_ns") {
+            return r_.read_int64_field(ps.span.start_ns, ps.has_start_ns, true, error);
+        }
+        if (k == "end_ns") {
+            return r_.read_int64_field(ps.span.end_ns, ps.has_end_ns, true, error);
+        }
+        if (k == "timestamp") {
+            ps.has_zipkin_hint = true;
+            return r_.read_int64_field(ps.timestamp_us, ps.has_timestamp_us, false, error);
+        }
+        if (k == "duration") {
+            ps.has_zipkin_hint = true;
+            return r_.read_int64_field(ps.duration_us, ps.has_duration_us, false, error);
+        }
+        if (k == "localEndpoint") {
+            ps.has_zipkin_hint = true;
+            r_.skip_ws();
+            if (r_.peek() != '{') return r_.skip_value(error, depth);
+            return r_.for_each_object_field([&](const std::string& ek, std::string& e2, int d2) {
+                if (ek == "serviceName") {
+                    bool v = false;
+                    return r_.read_scalar_as_string(ps.span.service, v, e2);
+                }
+                return r_.skip_value(e2, d2);
+            }, error, depth);
+        }
+        if (k == "tags") {
+            return parse_tags_cohort(ps.span.cohort, error, depth);
+        }
+        if (k == "links") {
+            return parse_links_array(ps.span.links, error, depth);
+        }
+        return r_.skip_value(error, depth);
+    }
+
+    bool parse_compact_or_zipkin_array(std::string& error, int depth) {
+        r_.skip_ws();
+        if (r_.peek() != '[') {
+            return r_.skip_value(error, depth);
+        }
+        return r_.for_each_array_elem([&](std::string& err, int d) {
+            r_.skip_ws();
+            if (r_.peek() != '{') {
+                ++stats_.skipped_records;
+                return r_.skip_value(err, d);
+            }
+            PendingSpan ps;
+            if (!r_.for_each_object_field([&](const std::string& k, std::string& e2, int d2) {
+                return read_span_object_field(ps, k, e2, d2);
+            }, err, d)) {
+                return false;
+            }
+            finalize_pending_span(ps);
+            return true;
+        }, error, depth);
+    }
+
+    bool parse_top_object(std::string& error, int depth) {
+        bool handled_container = false;
+        PendingSpan ps;
+        bool saw_span_fields = false;
+        if (!r_.for_each_object_field([&](const std::string& k, std::string& err, int d) {
+            if (k == "resourceSpans") {
+                handled_container = true;
+                return parse_otlp_resource_spans(err, d);
+            }
+            if (k == "data") {
+                handled_container = true;
+                return parse_jaeger_data(err, d);
+            }
+            if (k == "spans") {
+                handled_container = true;
+                return parse_compact_or_zipkin_array(err, d);
+            }
+            saw_span_fields = true;
+            return read_span_object_field(ps, k, err, d);
+        }, error, depth)) {
+            return false;
+        }
+        if (!handled_container) {
+            if (saw_span_fields) {
+                finalize_pending_span(ps);
+            } else {
+                ++stats_.skipped_records;
             }
         }
+        return true;
     }
-}
+};
 
 void group_spans_to_traces(std::vector<Span>&& spans, std::vector<Trace>& traces) {
     std::unordered_map<std::string, std::size_t> index;
@@ -703,57 +1248,13 @@ bool JsonTraceParser::parse_stream(std::istream& in,
                                    ParseStats* stats) {
     traces.clear();
     error.clear();
-    StreamReader reader(in);
+    BufferedReader reader(in);
     std::vector<Span> all_spans;
     ParseStats local_stats;
 
-    while (true) {
-        reader.skip_ws();
-        if (reader.peek() == EOF) {
-            break;
-        }
-        JsonValue val;
-        if (!reader.parse_value(val, error)) {
-            return false;
-        }
-        if (val.is_object()) {
-            if (val.get("resourceSpans")) {
-                local_stats.detected_otlp = true;
-                ingest_otlp(val, all_spans, local_stats.skipped_records);
-            } else if (const auto* arr = val.get("spans"); arr && arr->is_array()) {
-                for (const auto& item : *arr->as_array()) {
-                    Span s;
-                    if (decode_compact_span(item, s)) {
-                        all_spans.push_back(std::move(s));
-                    } else {
-                        ++local_stats.skipped_records;
-                    }
-                }
-            } else {
-                Span s;
-                if (decode_compact_span(val, s)) {
-                    all_spans.push_back(std::move(s));
-                } else {
-                    ++local_stats.skipped_records;
-                }
-            }
-        } else if (val.is_array()) {
-            for (const auto& item : *val.as_array()) {
-                if (item.is_object() && item.get("resourceSpans")) {
-                    local_stats.detected_otlp = true;
-                    ingest_otlp(item, all_spans, local_stats.skipped_records);
-                } else {
-                    Span s;
-                    if (decode_compact_span(item, s)) {
-                        all_spans.push_back(std::move(s));
-                    } else {
-                        ++local_stats.skipped_records;
-                    }
-                }
-            }
-        } else {
-            ++local_stats.skipped_records;
-        }
+    StreamingTraceDecoder decoder(reader, all_spans, local_stats);
+    if (!decoder.parse_root(error)) {
+        return false;
     }
 
     local_stats.spans_parsed = all_spans.size();
@@ -777,7 +1278,7 @@ bool JsonTraceParser::parse_file(const std::string& path,
                                  std::vector<Trace>& traces,
                                  std::string& error,
                                  ParseStats* stats) {
-    std::ifstream ifs(path);
+    std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
         error = "Failed to open input file: " + path;
         return false;

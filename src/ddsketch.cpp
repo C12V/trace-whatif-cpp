@@ -6,20 +6,35 @@
 
 namespace whatif {
 
+std::size_t DDSketch::required_slots(double alpha, double min_value, double max_value) {
+    if (alpha <= 0.0 || alpha >= 1.0) {
+        throw std::invalid_argument("DDSketch alpha must be in (0, 1)");
+    }
+    if (min_value <= 0.0 || max_value < min_value || !std::isfinite(min_value) || !std::isfinite(max_value)) {
+        throw std::invalid_argument("DDSketch value bounds must satisfy 0 < min <= max");
+    }
+    double gamma = (1.0 + alpha) / (1.0 - alpha);
+    double log_gamma = std::log(gamma);
+    double needed = std::ceil(std::log(max_value / min_value) / log_gamma) + 2.0;
+    if (!std::isfinite(needed) || needed > static_cast<double>(kMaxAutoSlots)) {
+        throw std::invalid_argument("DDSketch alpha requires more slots than permitted limit");
+    }
+    return static_cast<std::size_t>(std::max(needed, 2.0));
+}
+
 DDSketch::DDSketch(double alpha, std::size_t slot_count)
-    : alpha_(alpha), slots_(slot_count, 0) {
+    : alpha_(alpha) {
     if (alpha_ <= 0.0 || alpha_ >= 1.0) {
         throw std::invalid_argument("DDSketch alpha must be in (0, 1)");
     }
-    if (slot_count == 0) {
-        throw std::invalid_argument("DDSketch slot_count must be > 0");
-    }
+    std::size_t auto_slots = required_slots(alpha_, kMinPositiveValue, kMaxValue);
+    std::size_t final_slots = std::max(slot_count, auto_slots);
+    slots_.assign(final_slots, 0);
     gamma_ = (1.0 + alpha_) / (1.0 - alpha_);
     log_gamma_ = std::log(gamma_);
 }
 
 std::size_t DDSketch::bucket_index(double value) const noexcept {
-    // Logarithmic mapping covers [1, 1e17] inside 2048 slots for alpha = 0.01.
     double raw = std::ceil(std::log(value) / log_gamma_);
     if (raw <= 0.0) {
         return 0;
@@ -66,7 +81,8 @@ void DDSketch::add(double value) {
         ++slots_.back();
         return;
     }
-    ++slots_[bucket_index(value)];
+    std::size_t idx = bucket_index(value);
+    ++slots_[idx];
 }
 
 void DDSketch::merge(const DDSketch& other) {

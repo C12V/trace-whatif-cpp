@@ -1,5 +1,5 @@
 CXX := g++
-CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Iinclude -pthread
+CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Iinclude -pthread
 LDFLAGS := -pthread -lm
 
 LIB_SRCS := \

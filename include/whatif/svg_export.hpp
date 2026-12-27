@@ -16,6 +16,7 @@ struct SvgExportOptions {
     int margin_right = 36;
     int margin_top = 84;
     int margin_bottom = 52;
+    DurationNs overlap_eps_ns = 0;
     std::string title = "Trace Flame-Critical-Path";
 };
 

@@ -9,11 +9,15 @@ namespace whatif {
 class DDSketch {
 public:
     static constexpr double kDefaultAlpha = 0.01;
-    static constexpr std::size_t kSlotCount = 2048;
+    static constexpr std::size_t kMaxAutoSlots = 2000000;
     static constexpr double kMinPositiveValue = 1.0;
     static constexpr double kMaxValue = 1e17;
 
-    explicit DDSketch(double alpha = kDefaultAlpha, std::size_t slot_count = kSlotCount);
+    static std::size_t required_slots(double alpha,
+                                      double min_value = kMinPositiveValue,
+                                      double max_value = kMaxValue);
+
+    explicit DDSketch(double alpha = kDefaultAlpha, std::size_t slot_count = 0);
 
     void add(double value);
     void merge(const DDSketch& other);
