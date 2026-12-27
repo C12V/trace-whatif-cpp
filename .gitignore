@@ -1,0 +1,8 @@
+build/
+*.o
+*.a
+*.so
+*.out
+*.svg
+trace-whatif
+test_whatif
