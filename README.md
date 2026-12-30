@@ -1,5 +1,7 @@
 # trace-whatif-cpp
 
+[![CI](https://github.com/C12V/trace-whatif-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/C12V/trace-whatif-cpp/actions/workflows/ci.yml)
+
 Motor contrafactual em C++20 para traces distribuidos (OTLP JSON, Jaeger JSON, Zipkin v2 e NDJSON), sem dependencias externas. Reconstroi o DAG causal de cada requisicao via poset de intervalos com reducao transitiva (diagrama de Hasse), calcula caminho critico e teto de economia por efeito sombra (incluindo self-time de nos nao-folha), executa simulacoes contrafactuais deterministicas e estocasticas (Monte Carlo, hedged requests e atribuicao marginal de p99), estima quantis de cauda via DDSketch auto-dimensionado e detecta contensao causal pela concorrencia na chegada.
 
 ## Funcionalidades
